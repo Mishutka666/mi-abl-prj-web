@@ -1,0 +1,406 @@
+<!doctype html>
+<html lang="ru">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>MI ABL PRJ</title>
+<style>
+:root{color-scheme:light dark;--bg:#edede7;--card:#fafaf6;--ink:#222723;--muted:#586258;--line:#cdd2c8;--accent:#285d42;--highlight:#def1ce}
+@media(prefers-color-scheme:dark){:root{--bg:#181d19;--card:#222a24;--ink:#edf1e8;--muted:#aab8aa;--line:#49554b;--accent:#b3dda2;--highlight:#344b35}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px system-ui,sans-serif}
+main{max-width:55rem;margin:auto;padding:1.25rem max(1rem,env(safe-area-inset-left)) max(2rem,env(safe-area-inset-bottom))}
+header,.row{display:flex;align-items:center;justify-content:space-between;gap:.65rem}
+header{flex-wrap:wrap;border-bottom:1px solid var(--line);padding-bottom:.8rem}
+strong{font-size:.95rem;letter-spacing:.1em}
+h1{font-size:clamp(1.7rem,6vw,2.6rem);margin:.6em 0;overflow-wrap:anywhere}
+h2{font-size:1.1rem;margin:0 0 .8rem}
+p{overflow-wrap:anywhere}
+small,#status{color:var(--muted)}
+#status{font-size:.875rem}
+section.panel,article{border:1px solid var(--line);border-radius:1rem;background:var(--card);padding:1rem;margin:1rem 0}
+button,input,select,textarea{font:inherit;color:inherit;min-height:44px}
+button,select,input,textarea{border:1px solid var(--line);border-radius:.65rem;padding:.55rem .75rem;background:var(--card)}
+button{cursor:pointer}
+button:disabled{opacity:.55;cursor:default}
+button[aria-pressed=true],.primary{background:var(--highlight);color:var(--accent);border-color:var(--accent);font-weight:650}
+button:focus-visible,input:focus-visible,select:focus-visible,textarea:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.project{width:100%;text-align:left;margin-bottom:.55rem;overflow-wrap:anywhere}
+.project small{display:block;margin-top:.25rem}
+#back{margin-top:1rem}
+#parts{display:flex;flex-wrap:wrap;gap:.4rem;margin:.65rem 0}
+#parts button{max-width:100%;overflow-wrap:anywhere}
+label.stack{display:grid;gap:.3rem;margin:.65rem 0}
+select,textarea,audio{width:100%}
+textarea{resize:vertical}
+#notes article{margin:.55rem 0;padding:.4rem .75rem}
+#notes label{display:flex;align-items:center;gap:.65rem;min-height:44px;overflow-wrap:anywhere}
+#notes label span{min-width:0;white-space:pre-wrap}
+#notes input{width:1.2rem;min-height:1.2rem;margin:0;flex:none;accent-color:var(--accent)}
+#notes small{display:block;margin:0 0 .35rem 1.85rem}
+#place{min-height:1.2em}
+</style>
+<main>
+<header><strong>MI ABL PRJ</strong><span id="status" role="status"></span><button id="refresh" type="button" hidden>Обновить</button></header>
+<section id="outside" class="panel" hidden>
+  <h1>Открыть Mac-хаб</h1>
+  <p>Подключись к той же Wi-Fi сети, что и Mac с запущенным MI ABL PRJ.</p>
+  <form id="hubForm">
+    <label class="stack">Имя Mac в сети или IP-адрес<input id="host" autocapitalize="none" autocomplete="off" placeholder="имя-maс.local" required></label>
+    <button class="primary">Открыть MI ABL PRJ</button>
+  </form>
+</section>
+<section id="pairPanel" class="panel" hidden>
+  <h1>Подключение к Mac</h1>
+  <form id="pairForm">
+    <label class="stack">Код из окна MI ABL PRJ на Mac<input id="code" inputmode="numeric" autocomplete="off" pattern="[0-9]{4}" maxlength="4" required></label>
+    <button class="primary">Подключить</button>
+  </form>
+</section>
+<section id="list" hidden><h1>В работе</h1><div id="projects"></div></section>
+<section id="detail" hidden>
+  <button id="back">‹ В работе</button>
+  <h1 id="title"></h1>
+  <p id="info"></p>
+  <section class="panel">
+    <h2>Баунсы</h2>
+    <p id="bounceStatus" role="status"></p>
+    <label class="stack" id="bouncePicker" hidden>Запись<select id="bounce"></select></label>
+    <audio id="audio" controls preload="metadata" hidden></audio>
+    <div id="parts" aria-label="Локаторы"></div>
+    <button id="repeat" aria-pressed="false" hidden>Повтор части</button>
+  </section>
+  <section class="panel">
+    <h2>Правки</h2>
+    <form id="noteForm">
+      <label class="stack">Новая правка<textarea id="draft" required rows="2"></textarea></label>
+      <label id="attachLabel" hidden><input id="attach" type="checkbox" checked> Привязать ко времени</label>
+      <p id="place"></p>
+      <button class="primary">Добавить правку</button>
+    </form>
+    <div id="notes"></div>
+  </section>
+</section>
+</main>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const audio = $('audio');
+let projects = [], notes = new Map(), current = null, selected = null;
+let revision = 0, projectsHash, loop = null, previousTime = 0, syncing = false;
+let authenticated = false, loadBounces = 0, pendingNote = null;
+
+function show(id) {
+  for (const panel of ['outside', 'pairPanel', 'list', 'detail']) $(panel).hidden = panel !== id;
+}
+
+function control(tag, text) {
+  const element = document.createElement(tag);
+  element.textContent = text;
+  return element;
+}
+
+function status(message) { $('status').textContent = message; }
+
+async function api(path, payload) {
+  const options = {cache: 'no-store'};
+  if (payload !== undefined) {
+    options.method = 'POST';
+    options.headers = {'Content-Type': 'application/json', 'X-MI-ABL-Web': '1'};
+    options.body = JSON.stringify(payload);
+  }
+  let response;
+  try { response = await fetch('/web/' + path, options); }
+  catch { throw new Error('Нет связи с Mac. Проверь Wi-Fi и запуск хаба.'); }
+  const data = await response.json();
+  if (response.status === 401) {
+    authenticated = false;
+    revision = 0;
+    projectsHash = undefined;
+    notes.clear();
+    audio.pause();
+    $('refresh').hidden = true;
+    show('pairPanel');
+  }
+  if (!response.ok) throw new Error(data.error || 'Ошибка хаба');
+  return data;
+}
+
+async function sync(changes = []) {
+  if (syncing) return false;
+  syncing = true;
+  try {
+    const data = await api('sync', {since: revision, changes, projectsHash});
+    if (data.rev < revision) {
+      revision = 0;
+      notes.clear();
+      projectsHash = undefined;
+      return false;
+    }
+    authenticated = true;
+    revision = data.rev;
+    projectsHash = data.projectsHash;
+    if (data.projects) projects = data.projects;
+    for (const note of data.notes) {
+      if (note.deleted) notes.delete(note.id);
+      else notes.set(note.id, note);
+    }
+    const fresh = current && projects.find(project => project.id === current.id);
+    if (fresh) {
+      const timingChanged = JSON.stringify(fresh.passport) !== JSON.stringify(current.passport);
+      current = fresh;
+      if (timingChanged) { resetLoop(); renderParts(); }
+      show('detail');
+      renderNotes();
+    } else {
+      show('list');
+      renderProjects();
+    }
+    $('refresh').hidden = false;
+    status(data.hubName || 'На связи с Mac');
+    return true;
+  } catch (error) {
+    status(error.message);
+    return false;
+  } finally { syncing = false; }
+}
+
+function renderProjects() {
+  const active = projects.filter(project => project.actual && !project.hidden);
+  $('projects').replaceChildren(...active.map(project => {
+    const button = control('button', project.name);
+    button.className = 'project';
+    const count = [...notes.values()].filter(note => note.projectId === project.id && !note.done).length;
+    button.append(control('small', count ? 'Открытых правок: ' + count : 'Открытых правок нет'));
+    button.onclick = () => openProject(project);
+    return button;
+  }));
+  if (!active.length) $('projects').append(control('p', 'Сейчас нет проектов в работе.'));
+}
+
+function resetLoop() {
+  loop = null;
+  $('repeat').setAttribute('aria-pressed', 'false');
+}
+
+async function openProject(project) {
+  if (current?.id !== project.id) {
+    $('draft').value = '';
+    pendingNote = null;
+  }
+  current = project;
+  $('title').textContent = project.name;
+  $('info').textContent = [project.passport?.set, project.passport?.tempo && project.passport.tempo + ' BPM'].filter(Boolean).join(' · ');
+  show('detail');
+  renderNotes();
+  await refreshBounces(true);
+}
+
+async function refreshBounces(reset = false) {
+  if (!current) return;
+  const projectId = current.id;
+  const request = ++loadBounces;
+  if (reset) {
+    $('bouncePicker').hidden = true;
+    setBounce(null);
+  }
+  $('bounceStatus').textContent = 'Загрузка…';
+  try {
+    const bounces = await api('bounces?project=' + encodeURIComponent(projectId));
+    if (request !== loadBounces) return;
+    $('bounceStatus').textContent = bounces.length ? '' : 'У проекта пока нет привязанных баунсов.';
+    $('bouncePicker').hidden = !bounces.length;
+    $('bounce').replaceChildren(...bounces.map(bounce => {
+      const option = control('option', [bounce.folder, bounce.name + '.' + bounce.ext].filter(Boolean).join(' / '));
+      option.value = bounce.id;
+      return option;
+    }));
+    $('bounce').onchange = () => setBounce(bounces.find(bounce => bounce.id === $('bounce').value));
+    const next = bounces.find(bounce => bounce.id === selected?.id) ?? bounces[0];
+    if (next?.id !== selected?.id) setBounce(next);
+    if (next) $('bounce').value = next.id;
+  } catch (error) {
+    if (request === loadBounces) $('bounceStatus').textContent = error.message;
+  }
+}
+
+function setBounce(bounce) {
+  selected = bounce;
+  resetLoop();
+  audio.pause();
+  audio.hidden = !bounce;
+  if (bounce) audio.src = '/web/bounce/file?id=' + encodeURIComponent(bounce.id);
+  else audio.removeAttribute('src');
+  audio.load();
+  renderParts();
+}
+
+function offset() { return current?.passport?.songStart ?? 0; }
+function ready() { return !!selected && Number.isFinite(audio.duration) && audio.duration > 0; }
+
+function locators() {
+  if (!ready()) return [];
+  return (current?.passport?.parts ?? [])
+    .map(part => ({name: part.name, time: Math.max(0, part.seconds - offset()), seconds: part.seconds}))
+    .filter(part => part.seconds >= offset() - 0.05 && part.time < audio.duration)
+    .sort((a, b) => a.time - b.time);
+}
+
+function format(seconds) {
+  const whole = Math.floor(Math.max(0, seconds));
+  return Math.floor(whole / 60) + ':' + String(whole % 60).padStart(2, '0');
+}
+
+function renderParts() {
+  const parts = locators();
+  $('parts').replaceChildren(...parts.map(part => {
+    const button = control('button', part.name + ' · ' + format(part.time));
+    button.onclick = () => { audio.currentTime = part.time; };
+    return button;
+  }));
+  $('repeat').hidden = !ready();
+  updatePlace();
+}
+
+function place() {
+  if (!ready() || !$('attach').checked) return '';
+  const part = locators().filter(locator => locator.time <= audio.currentTime + 0.05).pop();
+  return [part?.name, format(audio.currentTime + offset())].filter(Boolean).join(' · ');
+}
+
+function updatePlace() {
+  $('attachLabel').hidden = !ready();
+  $('place').textContent = place();
+}
+
+$('repeat').onclick = () => {
+  if (loop) { resetLoop(); return; }
+  const time = audio.currentTime;
+  const markers = locators();
+  loop = {
+    start: markers.filter(marker => marker.time <= time).pop()?.time ?? 0,
+    end: markers.find(marker => marker.time > time)?.time ?? audio.duration
+  };
+  previousTime = time;
+  $('repeat').setAttribute('aria-pressed', 'true');
+};
+
+function tick() {
+  const time = audio.currentTime;
+  if (loop && !audio.seeking && previousTime >= loop.start && previousTime < loop.end && time >= loop.end) {
+    audio.currentTime = loop.start;
+    previousTime = loop.start;
+    return;
+  }
+  previousTime = time;
+}
+
+audio.onloadedmetadata = renderParts;
+audio.onerror = () => {
+  if (selected) $('bounceStatus').textContent = 'Баунс недоступен или Safari не поддерживает его формат. Обнови список или выбери другой.';
+};
+audio.ontimeupdate = updatePlace;
+audio.onseeking = () => { previousTime = audio.currentTime; updatePlace(); };
+audio.onended = () => {
+  if (loop && loop.end === audio.duration) {
+    audio.currentTime = loop.start;
+    audio.play().catch(error => { status(error.message); });
+  }
+};
+setInterval(() => { if (!audio.paused) tick(); }, 30);
+$('attach').onchange = updatePlace;
+
+function renderNotes() {
+  const items = [...notes.values()].filter(note => note.projectId === current.id)
+    .sort((a, b) => Number(a.done) - Number(b.done) || a.created - b.created);
+  $('notes').replaceChildren(...items.map(note => {
+    const article = control('article', '');
+    const label = control('label', '');
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.checked = note.done;
+    checkbox.onchange = async () => {
+      checkbox.disabled = true;
+      const saved = await sync([{...note, done: checkbox.checked, doneAt: Math.max(Date.now() / 1000, note.doneAt + 0.001)}]);
+      if (!saved) checkbox.checked = note.done;
+      checkbox.disabled = false;
+    };
+    label.append(checkbox, control('span', note.text));
+    article.append(label);
+    if (note.place) article.append(control('small', note.place));
+    return article;
+  }));
+  if (!items.length) $('notes').append(control('p', 'Правок пока нет.'));
+}
+
+function noteId() {
+  // Safari предоставляет getRandomValues и на локальном HTTP.
+  const bytes = crypto.getRandomValues(new Uint8Array(16));
+  bytes[6] = (bytes[6] & 15) | 64;
+  bytes[8] = (bytes[8] & 63) | 128;
+  const hex = Array.from(bytes, byte => byte.toString(16).padStart(2, '0')).join('');
+  return [hex.slice(0,8), hex.slice(8,12), hex.slice(12,16), hex.slice(16,20), hex.slice(20)].join('-').toUpperCase();
+}
+
+$('noteForm').onsubmit = async event => {
+  event.preventDefault();
+  const text = $('draft').value.trim();
+  if (!text || !current || syncing) return;
+  const button = event.currentTarget.querySelector('button');
+  const now = Date.now() / 1000;
+  if (!pendingNote || pendingNote.text !== text) {
+    pendingNote = {id: noteId(), projectId: current.id, text, place: place(), done: false, deleted: false,
+      textAt: now, placeAt: now, doneAt: now, deletedAt: 0, created: now, rev: 0};
+  }
+  button.disabled = true;
+  $('draft').readOnly = true;
+  const attempt = pendingNote;
+  if (await sync([attempt]) && attempt === pendingNote) {
+    $('draft').value = '';
+    pendingNote = null;
+  }
+  button.disabled = false;
+  $('draft').readOnly = false;
+};
+
+$('back').onclick = () => {
+  loadBounces++;
+  current = null;
+  setBounce(null);
+  renderProjects();
+  show('list');
+};
+
+$('refresh').onclick = async () => { if (await sync() && current) await refreshBounces(); };
+$('pairForm').onsubmit = async event => {
+  event.preventDefault();
+  const button = event.currentTarget.querySelector('button');
+  button.disabled = true;
+  try {
+    await api('pair', {code: $('code').value, device: 'Safari'});
+    $('code').value = '';
+    await sync();
+  } catch (error) { status(error.message); }
+  finally { button.disabled = false; }
+};
+
+$('hubForm').onsubmit = event => {
+  event.preventDefault();
+  const host = $('host').value.trim();
+  try {
+    if (!/^(?:[a-z0-9.-]+|\[[0-9a-f:]+\])$/i.test(host)) throw new Error();
+    location.href = new URL('http://' + host + ':47800/web/').href;
+  } catch { status('Введи имя Mac с .local или IP-адрес.'); }
+};
+
+if (/^\/web\/?$/.test(location.pathname)) {
+  $('refresh').hidden = false;
+  status('Подключение…');
+  sync();
+  setInterval(() => { if (!document.hidden && authenticated) sync(); }, 6000);
+} else {
+  show('outside');
+}
+</script>
+</html>
